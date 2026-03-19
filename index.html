@@ -1432,10 +1432,169 @@ saveDeposit = function() {
 };
 
 // ═══ INIT ═══
+// API_URL — адрес бэкенда. Поменяй на свой после деплоя.
+const API_URL = window.TRADE_COCKPIT_API || 'https://your-backend.com';
+// user_id берём из Telegram или генерируем
+const USER_ID = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user)
+  ? String(tg.initDataUnsafe.user.id)
+  : 'local_' + Math.random().toString(36).slice(2);
+
 loadState();
 updateMM();
 updateJournal();
 document.getElementById('martinCard').style.display = state.strategy === 'martin' ? 'block' : 'none';
+
+// ═══ ЗАГРУЗКА РЕАЛЬНЫХ ДАННЫХ СЕССИЙ ═══
+async function loadSessions() {
+  try {
+    const resp = await fetch(API_URL + '/api/sessions');
+    if (!resp.ok) return;
+    const data = await resp.json();
+
+    const container = document.getElementById('view-sessions');
+    // Обновляем время в хедере
+    const statusEl = document.querySelector('.header-status');
+    const activeSessions = data.sessions.filter(s => s.status === 'active');
+    if (activeSessions.length > 0 && statusEl) {
+      statusEl.innerHTML = '<span class="pulse-dot"></span>' + activeSessions[0].name;
+    }
+
+    // Перестраиваем карточки сессий
+    let sessionsHtml = '';
+    for (const s of data.sessions) {
+      const isActive = s.status === 'active';
+      const badgeClass = isActive ? 'badge-live' : 'badge-wait';
+      const badgeText = isActive
+        ? '<span class="pulse-dot" style="width:5px;height:5px"></span>Активна'
+        : 'Через ' + s.opens_in_hours + 'ч';
+
+      let pairsHtml = '';
+      if (s.pairs) {
+        for (const p of s.pairs) {
+          const vol = p.volatility;
+          const volClass = vol > 70 ? 'vol-high' : vol > 45 ? 'vol-mid' : 'vol-low';
+          const payClass = p.payout >= 90 ? 'payout-good' : 'payout-ok';
+          pairsHtml += '<div class="pair-row">' +
+            '<span class="pair-name">' + p.pair + '</span>' +
+            '<div class="vol-track"><div class="vol-fill ' + volClass + '" style="width:' + vol + '%"></div></div>' +
+            '<span class="vol-label">' + vol + '%</span>' +
+            '<span class="payout ' + payClass + '">' + p.payout + '%</span>' +
+            '</div>';
+        }
+      }
+
+      let verdictHtml = '';
+      if (isActive) {
+        const topPairs = s.pairs ? s.pairs.slice(0, 2).map(p => p.pair).join(', ') : '';
+        verdictHtml = '<div class="verdict verdict-go">' +
+          '<svg class="verdict-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>' +
+          s.description + '. Топ: ' + topPairs + '</div>';
+      } else {
+        verdictHtml = '<div class="verdict verdict-wait">' +
+          '<svg class="verdict-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>' +
+          'Откроется через ' + s.opens_in_hours + ' ч. ' + s.description + '</div>';
+      }
+
+      sessionsHtml += '<div class="card">' +
+        '<div class="card-header"><span class="card-title">' + s.name + '</span>' +
+        '<span class="badge ' + badgeClass + '">' + badgeText + '</span></div>' +
+        pairsHtml + verdictHtml + '</div>';
+    }
+
+    // Находим место для вставки (до section-label "Ближайшие новости")
+    const newsLabel = container.querySelector('.section-label');
+    if (newsLabel) {
+      // Удаляем старые карточки сессий
+      const oldCards = container.querySelectorAll('.card');
+      oldCards.forEach((card, i) => {
+        if (i < data.sessions.length) card.remove();
+      });
+      newsLabel.insertAdjacentHTML('beforebegin', sessionsHtml);
+    }
+  } catch (e) {
+    console.log('Sessions API unavailable, using static data');
+  }
+}
+
+// ═══ СОХРАНЕНИЕ СДЕЛКИ НА СЕРВЕР ═══
+async function saveTradeToServer(asset, direction, result) {
+  try {
+    const bet = Math.round(state.deposit * state.riskPercent / 100);
+    await fetch(API_URL + '/api/trades', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        user_id: USER_ID,
+        asset: asset,
+        direction: direction,
+        result: result,
+        bet_size: bet
+      })
+    });
+  } catch (e) {
+    console.log('Could not save trade to server');
+  }
+}
+
+// ═══ ЗАГРУЗКА АНАЛИТИКИ С СЕРВЕРА ═══
+async function loadAnalytics() {
+  try {
+    const resp = await fetch(API_URL + '/api/analytics/' + USER_ID + '?days=7');
+    if (!resp.ok) return;
+    const data = await resp.json();
+
+    // Обновляем статистику журнала
+    if (data.stats.total > 0) {
+      document.getElementById('jWinrate').textContent = data.stats.winrate + '%';
+      document.getElementById('jWinrate').style.color =
+        data.stats.winrate >= 55 ? 'var(--green)' : data.stats.winrate >= 45 ? 'var(--amber)' : 'var(--red)';
+      document.getElementById('jTrades').textContent = data.stats.total;
+      const pnl = Math.round(data.stats.total_pnl || 0);
+      document.getElementById('jPnl').textContent = (pnl >= 0 ? '+' : '') + '$' + pnl;
+      document.getElementById('jPnl').style.color = pnl >= 0 ? 'var(--green)' : 'var(--red)';
+    }
+
+    // Обновляем лучшие часы
+    if (data.by_hour.length > 0) {
+      const hoursContainer = document.querySelector('#view-journal .card:nth-child(2)');
+      if (hoursContainer) {
+        const sorted = data.by_hour.sort((a, b) => b.winrate - a.winrate);
+        let hoursHtml = '<div class="card-header"><span class="card-title">Лучшие часы</span></div>';
+        for (const h of sorted.slice(0, 5)) {
+          const wrClass = h.winrate >= 60 ? 'wr-good' : h.winrate >= 50 ? 'wr-ok' : 'wr-bad';
+          hoursHtml += '<div class="hours-row"><span class="hours-label">' + h.hour + ':00</span>' +
+            '<span class="hours-wr ' + wrClass + '">' + h.winrate + '%</span></div>';
+        }
+        hoursContainer.innerHTML = hoursHtml;
+      }
+    }
+
+    // Обновляем дневную статистику для MM
+    if (data.today) {
+      state.todayWins = data.today.wins;
+      state.todayLosses = data.today.losses;
+      updateMM();
+    }
+
+  } catch (e) {
+    console.log('Analytics API unavailable, using local data');
+  }
+}
+
+// Патчим logTrade чтобы ещё отправлять на сервер
+const _origLogTrade2 = logTrade;
+logTrade = function(result) {
+  _origLogTrade2(result);
+  if (state.selectedAsset && state.selectedDir) {
+    saveTradeToServer(state.selectedAsset, state.selectedDir, result);
+  }
+};
+
+// Загружаем данные при старте
+loadSessions();
+loadAnalytics();
+// Обновляем сессии каждые 5 минут
+setInterval(loadSessions, 5 * 60 * 1000);
 </script>
 </body>
 </html>
